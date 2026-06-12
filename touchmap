@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""touchmap - map touchscreen input devices to the correct monitor on X11.
+
+Wraps `xinput map-to-output` with stable device identification and a
+config file of persistent rules. See README.md for usage.
+"""
+
+import argparse
+import collections
+import configparser
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+VERSION = "0.1.0-dev"
+
+CONFIG_PATH = os.path.expanduser("~/.config/touchmap.conf")
+
+# Bit 1 of the kernel "B: PROP=" bitmask in /proc/bus/input/devices is
+# INPUT_PROP_DIRECT: input coordinates map directly to screen coordinates.
+# Set on touchscreens, clear on touchpads and mice.
+INPUT_PROP_DIRECT_BIT = 0x2
+
+EXIT_OK = 0
+EXIT_RUNTIME_FAILURE = 1
+# Exit code 2 is argparse's own usage-error convention.
+EXIT_BAD_ENVIRONMENT = 3
+EXIT_BAD_ARGUMENT = 4
+
+KernelDevice = collections.namedtuple("KernelDevice", ["name", "vendor", "product", "prop_bits"])
+XinputPointer = collections.namedtuple("XinputPointer", ["name", "xinput_id"])
+Output = collections.namedtuple("Output", ["name", "is_primary", "geometry"])
+DeviceGroup = collections.namedtuple("DeviceGroup", ["name", "vendor_product", "xinput_ids", "is_touch"])
+
+
+def print_error(message):
+    print("touchmap: " + message, file=sys.stderr)
+
+
+def die(message, exit_code):
+    print_error(message)
+    sys.exit(exit_code)
+
+
+def warn(message):
+    print_error("warning: " + message)
+
+
+def run_command(argv):
+    return subprocess.run(argv, capture_output=True, text=True)
+
+
+def check_environment():
+    session_type = os.environ.get("XDG_SESSION_TYPE", "")
+    if session_type == "wayland":
+        die("requires X11; this is a Wayland session (the compositor owns touchscreen mapping)", EXIT_BAD_ENVIRONMENT)
+    if not os.environ.get("DISPLAY"):
+        die("no X display (DISPLAY is not set)", EXIT_BAD_ENVIRONMENT)
+    if shutil.which("xinput") is None:
+        die("'xinput' not found; install the xinput package", EXIT_BAD_ENVIRONMENT)
+    if shutil.which("xrandr") is None:
+        die("'xrandr' not found; install the x11-xserver-utils package", EXIT_BAD_ENVIRONMENT)
+
+
+# --- parsers (pure functions over command output / proc text) ---------------
+
+
+def strip_non_ascii(text):
+    """Both sides of the xinput/kernel name join pass through this, so a
+    non-ASCII character in a device name cannot break the match."""
+    return text.encode("ascii", "ignore").decode()
+
+
+def parse_xinput_slave_pointers(text):
+    """Extract (name, id) for every slave pointer in `xinput list` output."""
+    pointers = []
+    for line in text.splitlines():
+        match = re.search(r"id=(\d+)\s+\[slave\s+pointer", line)
+        if not match:
+            continue
+        # The name is everything before "id="; stripping non-ASCII also
+        # removes the unicode tree glyphs xinput draws around it.
+        prefix = line[: match.start()]
+        name = strip_non_ascii(prefix).strip()
+        pointers.append(XinputPointer(name=name, xinput_id=int(match.group(1))))
+    return pointers
+
+
+def parse_connected_outputs(text):
+    """Extract connected outputs from `xrandr --query` output.
+
+    Geometry is None for connected-but-inactive outputs.
+    """
+    outputs = []
+    for line in text.splitlines():
+        match = re.match(r"^(\S+) connected( primary)?(?: (\d+x\d+\+\d+\+\d+))?", line)
+        if not match:
+            continue
+        outputs.append(Output(
+            name=match.group(1),
+            is_primary=match.group(2) is not None,
+            geometry=match.group(3),
+        ))
+    return outputs
+
+
+def parse_kernel_device_blocks(text):
+    """Extract (name, vendor, product, prop_bits) records from /proc/bus/input/devices."""
+    devices = []
+    for block in text.split("\n\n"):
+        vendor = None
+        product = None
+        name = None
+        prop_bits = 0
+        for line in block.splitlines():
+            if line.startswith("I:"):
+                match = re.search(r"Vendor=([0-9a-fA-F]+)\s+Product=([0-9a-fA-F]+)", line)
+                if match:
+                    vendor = match.group(1).lower().zfill(4)
+                    product = match.group(2).lower().zfill(4)
+            elif line.startswith("N:"):
+                match = re.search(r'Name="(.*)"', line)
+                if match:
+                    name = match.group(1)
+            elif line.startswith("B: PROP="):
+                prop_bits = int(line.removeprefix("B: PROP=").strip(), 16)
+        if vendor is None or name is None:
+            continue
+        devices.append(KernelDevice(name=name, vendor=vendor, product=product, prop_bits=prop_bits))
+    return devices
+
+
+# --- enumeration (shell out, then parse) -------------------------------------
+
+
+def read_xinput_pointers():
+    result = run_command(["xinput", "list"])
+    if result.returncode != 0:
+        die("'xinput list' failed: " + result.stderr.strip(), EXIT_RUNTIME_FAILURE)
+    return parse_xinput_slave_pointers(result.stdout)
+
+
+def read_connected_outputs():
+    result = run_command(["xrandr", "--query"])
+    if result.returncode != 0:
+        die("'xrandr --query' failed: " + result.stderr.strip(), EXIT_RUNTIME_FAILURE)
+    return parse_connected_outputs(result.stdout)
+
+
+def read_kernel_devices():
+    try:
+        with open("/proc/bus/input/devices") as f:
+            text = f.read()
+    except OSError as error:
+        die("cannot read /proc/bus/input/devices: " + str(error), EXIT_RUNTIME_FAILURE)
+    return parse_kernel_device_blocks(text)
+
+
+def group_physical_devices(kernel_devices, pointers):
+    """Join xinput slave pointers to kernel devices by exact name.
+
+    One physical device can expose several xinput slave pointers (and several
+    kernel event nodes) under the same name; they form one group and one rule
+    maps all of them. Pointers with no kernel record (virtual devices such as
+    'Virtual core XTEST pointer') are dropped.
+
+    Limitation: two different physical devices sharing both name and
+    vendor:product cannot be told apart at the xinput layer and are treated
+    as one group.
+    """
+    kernel_by_name = collections.defaultdict(list)
+    for device in kernel_devices:
+        kernel_by_name[strip_non_ascii(device.name)].append(device)
+
+    pointers_by_name = collections.defaultdict(list)
+    for pointer in pointers:
+        pointers_by_name[pointer.name].append(pointer)
+
+    groups = []
+    for name, name_pointers in pointers_by_name.items():
+        kernel_records = kernel_by_name.get(name)
+        if not kernel_records:
+            continue
+        first = kernel_records[0]
+        groups.append(DeviceGroup(
+            name=name,
+            vendor_product=first.vendor + ":" + first.product,
+            xinput_ids=[p.xinput_id for p in name_pointers],
+            is_touch=any(record.prop_bits & INPUT_PROP_DIRECT_BIT for record in kernel_records),
+        ))
+    return groups
+
+
+def touch_groups(groups):
+    return [g for g in groups if g.is_touch]
+
+
+def group_identity(group):
+    """The stable identity a rule is keyed by: (vendor:product, device name)."""
+    return (group.vendor_product, group.name)
+
+
+# --- config ------------------------------------------------------------------
+
+VENDOR_PRODUCT_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{4}$")
+
+
+def rule_section_name(vendor_product, name):
+    # Identity first: device names may themselves contain "VVVV:PPPP"
+    # substrings, so the first token is the only unambiguous spot.
+    return vendor_product + " " + name
+
+
+def split_section_name(section):
+    """Split a config section header into (vendor_product, name), or None if malformed."""
+    parts = section.split(" ", 1)
+    if len(parts) != 2:
+        return None
+    vendor_product, name = parts
+    if not VENDOR_PRODUCT_RE.match(vendor_product):
+        return None
+    return (vendor_product, name)
+
+
+def load_rules():
+    """Return (ConfigParser, {(vendor_product, name): output}).
+
+    Missing file yields an empty config; malformed sections are warned about
+    and skipped but left in the ConfigParser so a later save preserves them.
+    """
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(CONFIG_PATH)
+    except configparser.Error as error:
+        die("cannot parse " + CONFIG_PATH + ": " + str(error), EXIT_RUNTIME_FAILURE)
+    rules = {}
+    for section in parser.sections():
+        identity = split_section_name(section)
+        if identity is None:
+            warn("ignoring malformed config section [" + section + "]")
+            continue
+        output = parser[section].get("output")
+        if not output:
+            warn("ignoring config section [" + section + "] with no 'output' key")
+            continue
+        rules[identity] = output
+    return parser, rules
+
+
+def store_rule(parser, vendor_product, name, output_name):
+    """Set (or replace) the rule for a device identity in the ConfigParser."""
+    section = rule_section_name(vendor_product, name)
+    if not parser.has_section(section):
+        parser.add_section(section)
+    parser[section]["output"] = output_name
+
+
+def save_rules(parser):
+    # Note: configparser drops hand-written comments on rewrite.
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    with open(CONFIG_PATH, "w") as f:
+        parser.write(f)
+
+
+# --- argument resolution ------------------------------------------------------
+
+
+def resolve_device_argument(arg, groups):
+    """Resolve a user-supplied device argument against touch-capable groups.
+
+    Tries exact name, then exact vendor:product (case-insensitive), then
+    case-insensitive substring. Dies with a helpful listing on failure.
+    """
+    candidates = touch_groups(groups)
+    if not candidates:
+        die("device '" + arg + "' matches nothing; no touch devices found", EXIT_BAD_ARGUMENT)
+
+    for group in candidates:
+        if group.name == arg:
+            return group
+
+    for group in candidates:
+        if group.vendor_product == arg.lower():
+            return group
+
+    substring_hits = [g for g in candidates if arg.lower() in g.name.lower()]
+    if len(substring_hits) == 1:
+        return substring_hits[0]
+
+    if substring_hits:
+        header = "device '" + arg + "' is ambiguous; it matches:"
+        listing = substring_hits
+    else:
+        header = "device '" + arg + "' matches nothing; touch devices are:"
+        listing = candidates
+    lines = [header] + ["  " + g.name + " [" + g.vendor_product + "]" for g in listing]
+    die("\n".join(lines), EXIT_BAD_ARGUMENT)
+
+
+def resolve_output_argument(arg, outputs):
+    """Resolve a user-supplied output name (case-insensitive exact match)."""
+    for output in outputs:
+        if output.name.lower() == arg.lower():
+            return output
+    lines = ["output '" + arg + "' is not connected; connected outputs are:"]
+    for output in outputs:
+        lines.append("  " + output.name)
+    die("\n".join(lines), EXIT_BAD_ARGUMENT)
+
+
+def map_group_to_output(group, output_name):
+    """Run `xinput map-to-output` for every xinput id in the group.
+
+    Returns a list of error messages (empty on full success).
+    """
+    errors = []
+    for xinput_id in group.xinput_ids:
+        result = run_command(["xinput", "map-to-output", str(xinput_id), output_name])
+        if result.returncode != 0:
+            errors.append("map-to-output failed for '" + group.name + "' (id " + str(xinput_id) + "): " + result.stderr.strip())
+    return errors
+
+
+# --- subcommands ---------------------------------------------------------------
+
+
+def cmd_list(args):
+    groups = group_physical_devices(read_kernel_devices(), read_xinput_pointers())
+    outputs = read_connected_outputs()
+    _, rules = load_rules()
+
+    # Build the decorated cell strings first, then measure them, so column
+    # widths can never drift from what is actually printed.
+    rows = []
+    for group in touch_groups(groups):
+        configured = rules.get(group_identity(group), "(not configured)")
+        ids = "ids=" + ",".join(str(i) for i in group.xinput_ids)
+        rows.append((group.name, "[" + group.vendor_product + "]", ids, configured))
+
+    print("Touch devices:")
+    if rows:
+        name_width = max(len(row[0]) for row in rows)
+        vp_width = max(len(row[1]) for row in rows)
+        id_width = max(len(row[2]) for row in rows)
+        for name, vendor_product, ids, configured in rows:
+            print("  {0:<{nw}}  {1:<{vw}}  {2:<{iw}}  -> {3}".format(
+                name, vendor_product, ids, configured,
+                nw=name_width, vw=vp_width, iw=id_width))
+    else:
+        print("  (none)")
+
+    present = {group_identity(g) for g in groups}
+    absent_rules = [(identity, output) for identity, output in sorted(rules.items()) if identity not in present]
+    if absent_rules:
+        print()
+        print("Rules for devices not currently present:")
+        for (vendor_product, name), output in absent_rules:
+            print("  " + name + "  [" + vendor_product + "]  -> " + output)
+
+    print()
+    print("Connected outputs:")
+    if outputs:
+        name_width = max(len(o.name) for o in outputs)
+        for output in outputs:
+            geometry = output.geometry if output.geometry else "(inactive)"
+            primary = "  (primary)" if output.is_primary else ""
+            print("  {0:<{nw}}  {1}{2}".format(output.name, geometry, primary, nw=name_width))
+    else:
+        print("  (none)")
+    return EXIT_OK
+
+
+def cmd_apply(args):
+    _, rules = load_rules()
+    if not rules:
+        return EXIT_OK
+
+    # apply runs on every hotplug event; when none of the configured devices
+    # are attached (checked against the free /proc read), return before
+    # spawning xinput/xrandr at all.
+    kernel_devices = read_kernel_devices()
+    present_identities = {(d.vendor + ":" + d.product, d.name) for d in kernel_devices}
+    if not any(identity in present_identities for identity in rules):
+        return EXIT_OK
+
+    groups = group_physical_devices(kernel_devices, read_xinput_pointers())
+    connected = {o.name for o in read_connected_outputs()}
+    groups_by_identity = {group_identity(g): g for g in groups}
+
+    failed = False
+    for identity, output_name in rules.items():
+        group = groups_by_identity.get(identity)
+        if group is None:
+            continue  # device not present; it may be plugged in later
+        if output_name not in connected:
+            continue  # output not connected; the same panel may return later
+        for message in map_group_to_output(group, output_name):
+            warn(message)
+            failed = True
+    return EXIT_RUNTIME_FAILURE if failed else EXIT_OK
+
+
+def cmd_map(args):
+    groups = group_physical_devices(read_kernel_devices(), read_xinput_pointers())
+    group = resolve_device_argument(args.device, groups)
+    output = resolve_output_argument(args.output, read_connected_outputs())
+
+    errors = map_group_to_output(group, output.name)
+    if errors:
+        # Do not save an unverified rule: silently re-applying a broken
+        # mapping at every login is worse than asking the user to re-run.
+        for message in errors:
+            print_error(message)
+        return EXIT_RUNTIME_FAILURE
+
+    parser, _ = load_rules()
+    store_rule(parser, group.vendor_product, group.name, output.name)
+    save_rules(parser)
+
+    device_count = len(group.xinput_ids)
+    plural = "s" if device_count > 1 else ""
+    print("mapped '" + group.name + "' (" + str(device_count) + " input device" + plural + ") to " + output.name + "; rule saved")
+    return EXIT_OK
+
+
+def build_arg_parser():
+    parser = argparse.ArgumentParser(
+        prog="touchmap",
+        description="Map touchscreens to the right monitor on X11.")
+    parser.add_argument("--version", action="version", version="touchmap " + VERSION)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    list_parser = subparsers.add_parser("list", help="show touch devices, outputs, current mappings")
+    list_parser.set_defaults(func=cmd_list)
+
+    apply_parser = subparsers.add_parser("apply", help="re-apply all saved rules")
+    apply_parser.set_defaults(func=cmd_apply)
+
+    map_parser = subparsers.add_parser("map", help="map a device to an output and save the rule")
+    map_parser.add_argument("device", help="device name, vendor:product, or unique name substring")
+    map_parser.add_argument("output", help="xrandr output name (e.g. HDMI-1)")
+    map_parser.set_defaults(func=cmd_map)
+
+    return parser
+
+
+def main():
+    args = build_arg_parser().parse_args()
+    check_environment()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

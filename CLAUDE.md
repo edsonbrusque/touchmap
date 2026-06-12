@@ -4,20 +4,25 @@
 
 CLI utility that maps touchscreen input devices to the correct monitor on X11. Wraps `xinput map-to-output` with: stable device identification, a config file of persistent rules, an interactive no-GUI assignment flow (tap the prompted monitor), and hotplug re-application.
 
-**Status: pre-implementation.** The plan and all design decisions live in TODO.md. Read it before writing any code.
+**Status: in development.** `list`, `map`, and `apply` are implemented; the remaining phases (interactive `assign`, autostart/hotplug integration) are planned in TODO.md.
 
-## Architecture (planned)
+## Architecture
 
-- Single Python 3 script (`touchmap`), stdlib only — no third-party packages.
+- Single Python 3 script (`touchmap`, executable, repo root), stdlib only — no third-party packages.
 - Gets device/output state by shelling out to `xinput` and `xrandr` and parsing their output. No python-xlib.
-- Config: `~/.config/touchmap.conf`, rules keyed by stable device identity (USB `vendor:product` + device name), never by xinput numeric ID.
-- Hotplug: delegated to `inputplug` running `touchmap apply` (optional external package); no daemon code of our own.
+- Layering inside the script, top to bottom: pure parsers (testable without hardware) -> thin shell-out readers -> name-join grouping -> config -> argument resolution -> `cmd_*` functions. Phase 2's `assign` should reuse these layers, not duplicate them.
+- Device identity: xinput names equal the kernel `N: Name=` strings in `/proc/bus/input/devices`, so the two layers are joined by exact name; a physical device's several slave pointers share one name and form one `DeviceGroup`. Touch capability = `INPUT_PROP_DIRECT` (bit 0x2) in the kernel `B: PROP=` bitmask on any record of the group.
+- Config: `~/.config/touchmap.conf` (INI/configparser), one section per rule, identity in the section header (`[vvvv:pppp Device Name]`, identity-first because names can embed `VVVV:PPPP`), single key `output`. Never store xinput numeric IDs.
+- Hotplug: delegated to `inputplug` running `touchmap apply` (optional external package); no daemon code of our own. `apply` is the hot path — it must stay cheap (it already exits before any subprocess spawn when no configured device is attached).
+- Exit codes: 0 OK, 1 runtime failure, 2 usage, 3 bad environment (Wayland/no DISPLAY/missing tool), 4 bad device/output argument.
 
 ## Run / test
 
-No build step. Target platform: Linux Mint / Cinnamon on X11 (developed on Cinnamon 6.6.7, X11 only — must fail gracefully with a clear message on Wayland).
+No build step. Unit tests (pure parser/grouping layer, fixtures captured from real hardware): `python3 -m unittest test_touchmap`.
 
-Manual testing requires real touch hardware; the dev machine has two touchscreens (see "Reference hardware" in TODO.md).
+Target platform: Linux Mint / Cinnamon on X11 (developed on Cinnamon 6.6.7, X11 only — fails gracefully with a clear message on Wayland).
+
+Full manual testing requires real touch hardware; the dev machine has two touchscreens (see "Reference hardware" in TODO.md).
 
 ## Project-specific gotchas
 
@@ -25,6 +30,7 @@ Manual testing requires real touch hardware; the dev machine has two touchscreen
 - **xinput numeric IDs are volatile.** They change across reboots and replugs. IDs are runtime-resolution only; never store them in config.
 - **`map-to-output` state is volatile.** Lost on reboot and whenever the device is removed/re-added (USB replug, monitor power-cycle). This is the whole reason the tool exists — `apply` must be cheap and idempotent.
 - A device may expose several event nodes / slave pointers (the WingCoolTouch exposes two); a rule must map **all** of them to the output.
+- Floated devices (`xinput float`) are invisible to touchmap by design: they show as `[floating slave]` in `xinput list`, send no core events, and are skipped by the slave-pointer parser.
 
 ## Related local files
 

@@ -10,27 +10,30 @@ On X11, a touchscreen's input is stretched across the whole virtual desktop by d
 
 ## Status
 
-**Pre-implementation.** The design is settled (see [TODO.md](TODO.md)); code is not written yet.
+**In development.** `list`, `map`, and `apply` work; the interactive `assign` flow and the autostart/hotplug integration are not implemented yet (see [TODO.md](TODO.md)).
 
-## Planned usage
+## Usage
 
 ```
 touchmap list                  # show touch devices, outputs, current mappings
-touchmap assign                # interactive: tap each monitor when prompted
 touchmap apply                 # re-apply all saved rules
 touchmap map <device> <output> # manual one-shot, also saves the rule
+touchmap assign                # interactive: tap each monitor when prompted (planned)
 ```
 
-Rules are stored in `~/.config/touchmap.conf`, keyed by stable device identity (USB vendor:product + name), not by volatile xinput IDs.
+`<device>` can be the exact device name, its `vendor:product` (e.g. `27c0:0858`), or any unique substring of the name.
+
+Rules are stored in `~/.config/touchmap.conf`, keyed by stable device identity (vendor:product + name), not by volatile xinput IDs.
 
 ## Requirements
 
 - X11 session (Wayland is out of scope — compositors handle mapping themselves)
-- Python 3 (stdlib only)
+- Python 3.9+ (stdlib only)
 - `xinput`, `xrandr`
 - Optional: [`inputplug`](https://github.com/andrewshadura/inputplug) for automatic re-mapping on hotplug
 
 ## Deeper docs
 
 - [TODO.md](TODO.md) — implementation plan and design notes
+- [CHANGELOG.md](CHANGELOG.md) — version history
 - [CLAUDE.md](CLAUDE.md) — architecture and conventions for contributors/AI assistants

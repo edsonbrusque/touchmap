@@ -15,15 +15,14 @@ Single Python 3 script, stdlib only, shelling out to `xinput`/`xrandr`. Subcomma
 - `touchmap apply` — resolve each saved rule to current xinput IDs and run `map-to-output`. Idempotent, silent on success, safe to run from autostart/hotplug hooks.
 - `touchmap map <device> <output>` — manual mapping for scripted/headless use; also saves the rule.
 
-Config at `~/.config/touchmap.conf`. Rule key: USB `vendor:product` (from `/proc/bus/input/devices` or sysfs) plus device name — never xinput numeric IDs (volatile). One rule must cover all slave pointers belonging to the physical device.
+Config at `~/.config/touchmap.conf`. Rule key: `vendor:product` (from `/proc/bus/input/devices`) plus device name — never xinput numeric IDs (volatile). One rule must cover all slave pointers belonging to the physical device.
 
 Hotplug/persistence: ship an autostart `.desktop` that runs `inputplug -c 'touchmap apply'` when inputplug is installed, falling back to a plain `touchmap apply` at login.
 
 ### Phase outline
 
-1. **Core plumbing** — device/output enumeration, config read/write, `list`, `map`, `apply`.
-2. **Interactive assign** — touch-event detection loop, `assign` subcommand.
-3. **Persistence integration** — autostart entry, inputplug hook, install instructions; replace the hand-written script on the dev machine.
+1. **Interactive assign** — touch-event detection loop, `assign` subcommand.
+2. **Persistence integration** — autostart entry, inputplug hook, install instructions; replace the hand-written script on the dev machine.
 
 ### Out of scope
 
@@ -34,9 +33,7 @@ Hotplug/persistence: ship an autostart `.desktop` that runs `inputplug -c 'touch
 
 ### Risks / open questions
 
-- Exact parsing strategy for matching xinput devices to `/proc/bus/input/devices` entries (needed for stable vendor:product keys) — decide in phase 1.
-- `assign` must ignore the laptop touchpad and mice while listening — filter to touch-capable devices (ABS axes / touch classes) before listening.
-- Behaviour when a configured monitor is not connected: skip silently (the same panel may be plugged in later).
+- `assign` must ignore the laptop touchpad and mice while listening — filter to touch-capable devices before listening (the `touch_groups()` filter from phase 1 provides this).
 
 ---
 
