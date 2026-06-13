@@ -1,28 +1,14 @@
 # TODO
 
-## Plan: initial implementation
+## Plan: persistence & hotplug integration (Phase 2)
 
 ### Goal
 
-A CLI tool that makes touchscreen-to-monitor mapping on X11 a one-time interactive setup instead of a hand-maintained script. Rules persist across reboots and USB replugs.
+Make saved rules survive login and USB/monitor hotplug without anyone running `touchmap apply` by hand, and retire the hand-written predecessor on the dev machine.
 
 ### Approach
 
-Single Python 3 script, stdlib only, shelling out to `xinput`/`xrandr`. Subcommands:
-
-- `touchmap list` — enumerate touch-capable devices and connected outputs; show current and configured mappings.
-- `touchmap assign` — interactive flow: for each connected output, prompt "tap the screen on <output> now", listen for events on all touch devices (`xinput test-xi2` or per-device `xinput test`), and map whichever device fires to that output. Save rules.
-- `touchmap apply` — resolve each saved rule to current xinput IDs and run `map-to-output`. Idempotent, silent on success, safe to run from autostart/hotplug hooks.
-- `touchmap map <device> <output>` — manual mapping for scripted/headless use; also saves the rule.
-
-Config at `~/.config/touchmap.conf`. Rule key: `vendor:product` (from `/proc/bus/input/devices`) plus device name — never xinput numeric IDs (volatile). One rule must cover all slave pointers belonging to the physical device.
-
-Hotplug/persistence: ship an autostart `.desktop` that runs `inputplug -c 'touchmap apply'` when inputplug is installed, falling back to a plain `touchmap apply` at login.
-
-### Phase outline
-
-1. **Interactive assign** — touch-event detection loop, `assign` subcommand.
-2. **Persistence integration** — autostart entry, inputplug hook, install instructions; replace the hand-written script on the dev machine.
+Ship an autostart `.desktop` entry that runs `inputplug -c 'touchmap apply'` when `inputplug` is installed, falling back to a plain `touchmap apply` at login when it is not. No daemon of our own — `apply` is already the cheap, idempotent hot path that no-ops before spawning anything when no configured device is attached, so running it on every hierarchy event is fine. Add install/uninstall instructions, including removing the predecessor `~/.local/bin/map-touchscreens.sh` and its autostart entry.
 
 ### Out of scope
 
@@ -30,10 +16,6 @@ Hotplug/persistence: ship an autostart `.desktop` that runs `inputplug -c 'touch
 - Touch *calibration* (corner accuracy) — that's xinput_calibrator's job.
 - GUI of any kind.
 - Rotation/transformation matrices beyond what `map-to-output` already handles.
-
-### Risks / open questions
-
-- `assign` must ignore the laptop touchpad and mice while listening — filter to touch-capable devices before listening (the `touch_groups()` filter from phase 1 provides this).
 
 ---
 

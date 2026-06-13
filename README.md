@@ -10,7 +10,7 @@ On X11, a touchscreen's input is stretched across the whole virtual desktop by d
 
 ## Status
 
-**In development.** `list`, `map`, and `apply` work; the interactive `assign` flow and the autostart/hotplug integration are not implemented yet (see [TODO.md](TODO.md)).
+**In development.** `list`, `map`, `apply`, and the interactive `assign` flow work; the autostart/hotplug integration is not implemented yet (see [TODO.md](TODO.md)).
 
 ## Usage
 
@@ -18,7 +18,7 @@ On X11, a touchscreen's input is stretched across the whole virtual desktop by d
 touchmap list                  # show touch devices, outputs, current mappings
 touchmap apply                 # re-apply all saved rules
 touchmap map <device> <output> # manual one-shot, also saves the rule
-touchmap assign                # interactive: tap each monitor when prompted (planned)
+touchmap assign                # interactive: tap each monitor when prompted
 ```
 
 `<device>` can be the exact device name, its `vendor:product` (e.g. `27c0:0858`), or any unique substring of the name.

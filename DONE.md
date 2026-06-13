@@ -1,5 +1,19 @@
 # DONE
 
+## 2026-06-13 13:06 UTC — Interactive `assign` (tap-to-map flow)
+
+Added the `touchmap assign` subcommand. For each active output it flashes the monitor (dim then restore via `xrandr --brightness`) and prompts the user to tap it, detects which touch device responds, maps it immediately with `map-to-output`, and writes all rules in one save at the end. Enter skips a monitor that is not a touchscreen, and the loop ends early once every touch device has been assigned.
+
+Detection avoids parsing event text entirely: `assign` spawns one `xinput test` child per slave-pointer id (so the WingCool's two ids are both watched) and polls their pipes with `selectors` — the first pipe to emit any byte identifies its device group. Each child is wrapped in `stdbuf -oL` because xinput block-buffers stdout when it is a pipe, which would otherwise hold a tap's events invisibly. `stdbuf` is needed only by `assign`, so it is checked in `cmd_assign` rather than `check_environment()`, leaving the `apply` hot path untouched.
+
+stdin (Enter-to-skip) and the device pipes share a single `selectors` loop — no threads. The fds are read with `os.read` rather than `sys.stdin`, since a buffered reader can swallow bytes the selector then never reports; the terminal stays in canonical mode so reads return whole lines. Trailing finger-lift events and the sibling slave pointer of a multi-interface device are swallowed by a short drain after each detection, and a zero-length drain before each prompt discards idle touches and stray keystrokes from between prompts — so input given at or after the prompt is always intentional (an Enter during the flash still counts as a skip). Mappings apply immediately for tactile feedback, but rules are saved only on clean completion: Ctrl-C and Ctrl-D save nothing. Listeners are spawned once and terminated/reaped in a `finally`, so no `xinput test` children or zombies outlive the session.
+
+The new code reuses the existing layers throughout (`touch_groups`, `group_identity`, `read_connected_outputs`, `map_group_to_output`, `load_rules`/`store_rule`/`save_rules`); the `list` and `assign` rule-line summaries now share a `format_rule_line` helper so their formatting cannot drift apart. Eight unit tests were added for the new pure helpers (active-output filtering, the unassigned-group completion predicate, prompt and summary formatting), bringing the suite to 23.
+
+One platform constraint matters for the hotplug phase: on the dev machine's X server, `xinput test` does not exit or close its pipe when its device is unplugged — the child keeps running silently on the dead id. The pipe-EOF path that retires a listener is therefore dormant here (it is defensive for X servers that do close the pipe), and removal detection must not be built on `xinput test` exiting. This is why Phase 2 delegates hotplug to `inputplug` (XInput hierarchy events) rather than watching test pipes.
+
+Verified on the reference hardware: happy-path assignment of both touchscreens; Enter-skip preserving an absent device's existing rule; the "already assigned" notice on a duplicate tap; correct drain behaviour against rapid multi-taps; Ctrl-C and Ctrl-D saving nothing with brightness restored and no orphaned listeners; non-tty stdin rejected with the usage exit code; and a single-output run.
+
 ## 2026-06-12 15:40 UTC — Phase 1: core plumbing (`list`, `map`, `apply`)
 
 Implemented the `touchmap` script (single file, Python 3 stdlib only) with the first three subcommands, plus `test_touchmap.py` (15 unittest cases for the pure parsing/grouping layer, using outputs captured from the reference hardware as fixtures).

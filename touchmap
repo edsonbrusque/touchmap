@@ -10,9 +10,11 @@ import collections
 import configparser
 import os
 import re
+import selectors
 import shutil
 import subprocess
 import sys
+import time
 
 VERSION = "0.1.0-dev"
 
@@ -23,9 +25,25 @@ CONFIG_PATH = os.path.expanduser("~/.config/touchmap.conf")
 # Set on touchscreens, clear on touchpads and mice.
 INPUT_PROP_DIRECT_BIT = 0x2
 
+# Trailing finger-lift events (and the sibling slave pointer of a
+# multi-interface device) keep arriving briefly after a tap; discard
+# everything for this window so they cannot answer the next prompt.
+TAP_DRAIN_SECONDS = 0.5
+# assign's dim-then-restore flash, showing which physical monitor an
+# xrandr output name refers to.
+FLASH_BRIGHTNESS = 0.4
+# Brightness restored after the flash. assign assumes outputs sit at the
+# xrandr default of 1.0; a user's prior custom --brightness is not preserved.
+NORMAL_BRIGHTNESS = 1.0
+FLASH_SECONDS = 0.4
+PIPE_READ_BYTES = 4096
+# Grace period for `xinput test` children to exit on SIGTERM before SIGKILL.
+LISTENER_SHUTDOWN_SECONDS = 2.0
+
 EXIT_OK = 0
 EXIT_RUNTIME_FAILURE = 1
-# Exit code 2 is argparse's own usage-error convention.
+# argparse's own usage-error convention; assign reuses it for non-tty stdin.
+EXIT_USAGE = 2
 EXIT_BAD_ENVIRONMENT = 3
 EXIT_BAD_ARGUMENT = 4
 
@@ -33,6 +51,7 @@ KernelDevice = collections.namedtuple("KernelDevice", ["name", "vendor", "produc
 XinputPointer = collections.namedtuple("XinputPointer", ["name", "xinput_id"])
 Output = collections.namedtuple("Output", ["name", "is_primary", "geometry"])
 DeviceGroup = collections.namedtuple("DeviceGroup", ["name", "vendor_product", "xinput_ids", "is_touch"])
+Listener = collections.namedtuple("Listener", ["group", "xinput_id", "process"])
 
 
 def print_error(message):
@@ -264,6 +283,12 @@ def save_rules(parser):
         parser.write(f)
 
 
+def format_rule_line(name, vendor_product, output_name):
+    """One indented display line for a saved rule, shared by the `list` and
+    `assign` summaries so their formatting cannot drift apart."""
+    return "  " + name + "  [" + vendor_product + "]  -> " + output_name
+
+
 # --- argument resolution ------------------------------------------------------
 
 
@@ -323,6 +348,173 @@ def map_group_to_output(group, output_name):
     return errors
 
 
+# --- interactive assign (tap detection) ----------------------------------------
+
+# wait_for_tap outcomes.
+TAP_DETECTED = "tap"
+TAP_SKIPPED = "skip"
+TAP_ABORTED = "abort"
+TAP_NO_LISTENERS = "no-listeners"
+
+
+def assignable_outputs(outputs):
+    """Outputs worth prompting for: connected AND active (mapping a device
+    to an inactive output would be useless)."""
+    return [o for o in outputs if o.geometry is not None]
+
+
+def unassigned_touch_groups(groups, assigned_identities):
+    """Touch groups with no assignment yet this session. Doubles as the
+    completion predicate: an empty result means every device has a rule."""
+    return [g for g in touch_groups(groups) if group_identity(g) not in assigned_identities]
+
+
+def format_assign_prompt(output):
+    primary = ", primary" if output.is_primary else ""
+    return ("Tap the screen on " + output.name + " (" + output.geometry + primary
+            + ") now, or press Enter to skip it.")
+
+
+def format_assign_summary(assignments):
+    """One line per saved rule, in assignment order."""
+    return [format_rule_line(group.name, group.vendor_product, output_name)
+            for group, output_name in assignments]
+
+
+def set_output_brightness(output_name, brightness):
+    """Best-effort xrandr brightness change; returns success. Never dies:
+    the flash is a UX nicety, the text prompt alone is sufficient."""
+    result = run_command(["xrandr", "--output", output_name, "--brightness", str(brightness)])
+    return result.returncode == 0
+
+
+def flash_output(output_name):
+    """Briefly dim the prompted output so the user can see which physical
+    monitor the xrandr name refers to. Restores to full brightness, assuming
+    the output was at the xrandr default (1.0)."""
+    if not set_output_brightness(output_name, FLASH_BRIGHTNESS):
+        return
+    try:
+        time.sleep(FLASH_SECONDS)
+    finally:
+        # Restore even if Ctrl-C lands inside the sleep.
+        set_output_brightness(output_name, NORMAL_BRIGHTNESS)
+
+
+def spawn_touch_listeners(groups):
+    """Start one `xinput test` child per slave pointer id; return {stdout fd: Listener}.
+
+    Any byte arriving on a pipe identifies its group - the event text itself
+    is never parsed. stdbuf forces line buffering: xinput's stdio
+    block-buffers when stdout is a pipe, so without it a tap's events could
+    sit invisible in the child's buffer.
+    """
+    listeners = {}
+    for group in groups:
+        for xinput_id in group.xinput_ids:
+            try:
+                process = subprocess.Popen(
+                    ["stdbuf", "-oL", "xinput", "test", str(xinput_id)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL)
+            except OSError as error:
+                terminate_listeners(listeners)
+                die("cannot start listener for '" + group.name + "' (id " + str(xinput_id) + "): " + str(error), EXIT_RUNTIME_FAILURE)
+            listeners[process.stdout.fileno()] = Listener(group=group, xinput_id=xinput_id, process=process)
+    return listeners
+
+
+def reap_listener_process(process):
+    """Wait for a child, escalating to SIGKILL if it ignores SIGTERM."""
+    try:
+        process.wait(timeout=LISTENER_SHUTDOWN_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+    process.stdout.close()
+
+
+def retire_listener(selector, listeners, fd):
+    """Drop a listener whose pipe hit EOF (its xinput child exited, e.g. the
+    device was unplugged mid-session)."""
+    selector.unregister(fd)
+    listener = listeners.pop(fd)
+    reap_listener_process(listener.process)
+    warn("listener for '" + listener.group.name + "' (id " + str(listener.xinput_id) + ") exited; was the device unplugged?")
+
+
+def terminate_listeners(listeners):
+    """Stop every remaining child; runs on all exit paths so no `xinput test`
+    processes or zombies outlive the session."""
+    # Signal all children first, then reap, so slow exits overlap instead of
+    # serialising a per-child timeout.
+    for listener in listeners.values():
+        listener.process.terminate()
+    for listener in listeners.values():
+        reap_listener_process(listener.process)
+
+
+def drain_listener_pipes(selector, listeners, stdin_fd, seconds):
+    """Discard everything readable until the window has been silent.
+
+    With seconds=0 each select() is non-blocking, so the call returns as soon
+    as nothing more is pending - but a continuously active fd (e.g. a finger
+    held on the screen) keeps it draining until that source falls silent.
+    Stale stdin lines are discarded too (a queued Enter must not skip an
+    output the user has not seen prompted yet); stdin EOF does not persist on
+    a tty, so it is safe to ignore here.
+    """
+    deadline = time.monotonic() + seconds
+    while True:
+        remaining = max(deadline - time.monotonic(), 0.0)
+        events = selector.select(timeout=remaining)
+        if not events:
+            return
+        for key, _ in events:
+            if key.fd == stdin_fd:
+                os.read(stdin_fd, PIPE_READ_BYTES)
+                continue
+            if os.read(key.fd, PIPE_READ_BYTES) == b"":
+                retire_listener(selector, listeners, key.fd)
+
+
+def wait_for_tap(selector, listeners, assigned, stdin_fd):
+    """Block until a touch device fires or the user types a line.
+
+    Returns (outcome, group): (TAP_DETECTED, group) for a tap from a
+    not-yet-assigned device, otherwise one of TAP_SKIPPED / TAP_ABORTED /
+    TAP_NO_LISTENERS paired with None.
+    """
+    while True:
+        if not listeners:
+            return TAP_NO_LISTENERS, None
+        events = selector.select()  # blocks; Ctrl-C raises from here
+        # An explicit Enter outranks any touch event in the same batch.
+        if any(key.fd == stdin_fd for key, _ in events):
+            # Read the raw fd, not sys.stdin: Python's buffered reader could
+            # slurp bytes the selector would then never report again. The
+            # terminal stays in canonical mode, so reads return whole lines.
+            data = os.read(stdin_fd, PIPE_READ_BYTES)
+            if data == b"":
+                return TAP_ABORTED, None  # Ctrl-D
+            return TAP_SKIPPED, None
+        for key, _ in events:
+            chunk = os.read(key.fd, PIPE_READ_BYTES)
+            if chunk == b"":
+                retire_listener(selector, listeners, key.fd)
+                continue
+            group = listeners[key.fd].group
+            identity = group_identity(group)
+            if identity in assigned:
+                print("'" + group.name + "' is already assigned to " + assigned[identity] + "; tap a different screen or press Enter to skip")
+                drain_listener_pipes(selector, listeners, stdin_fd, TAP_DRAIN_SECONDS)
+                # The drain may have retired listeners and consumed the rest
+                # of this batch; start a fresh select.
+                break
+            return TAP_DETECTED, group
+
+
 # --- subcommands ---------------------------------------------------------------
 
 
@@ -357,7 +549,7 @@ def cmd_list(args):
         print()
         print("Rules for devices not currently present:")
         for (vendor_product, name), output in absent_rules:
-            print("  " + name + "  [" + vendor_product + "]  -> " + output)
+            print(format_rule_line(name, vendor_product, output))
 
     print()
     print("Connected outputs:")
@@ -425,6 +617,91 @@ def cmd_map(args):
     return EXIT_OK
 
 
+def cmd_assign(args):
+    if not sys.stdin.isatty():
+        die("assign is interactive; run it from a terminal", EXIT_USAGE)
+    # Needed by the listener spawn; checked here rather than in
+    # check_environment() so the apply hotplug hot path never pays for it.
+    if shutil.which("stdbuf") is None:
+        die("'stdbuf' not found; install the coreutils package", EXIT_BAD_ENVIRONMENT)
+
+    groups = group_physical_devices(read_kernel_devices(), read_xinput_pointers())
+    candidates = touch_groups(groups)
+    if not candidates:
+        die("no touch devices found; nothing to assign", EXIT_RUNTIME_FAILURE)
+    outputs = assignable_outputs(read_connected_outputs())
+    if not outputs:
+        die("no active outputs found; nothing to assign to", EXIT_RUNTIME_FAILURE)
+
+    stdin_fd = sys.stdin.fileno()
+    listeners = spawn_touch_listeners(candidates)
+    selector = selectors.DefaultSelector()
+
+    assigned = {}     # identity -> output name
+    assignments = []  # ordered (group, output name), for save and summary
+    try:
+        selector.register(stdin_fd, selectors.EVENT_READ)
+        for fd in listeners:
+            selector.register(fd, selectors.EVENT_READ)
+
+        for output in outputs:
+            if not unassigned_touch_groups(groups, assigned):
+                print("all touch devices are assigned; skipping remaining outputs")
+                break
+            if not listeners:
+                warn("all device listeners have exited; finishing early")
+                break
+            # Discard touches and keystrokes from between prompts BEFORE the
+            # prompt prints: everything after it is intentional input, and an
+            # Enter given promptly (during the flash) must count as a skip.
+            drain_listener_pipes(selector, listeners, stdin_fd, 0)
+            print(format_assign_prompt(output))
+            flash_output(output.name)
+            outcome, group = wait_for_tap(selector, listeners, assigned, stdin_fd)
+            if outcome == TAP_ABORTED:
+                print_error("aborted; no rules saved")
+                return EXIT_RUNTIME_FAILURE
+            if outcome == TAP_SKIPPED:
+                print("skipped " + output.name)
+                continue
+            if outcome == TAP_NO_LISTENERS:
+                warn("all device listeners have exited; finishing early")
+                break
+            # Map first so the user gets instant feedback, then swallow the
+            # tap's trailing events before the next prompt.
+            errors = map_group_to_output(group, output.name)
+            drain_listener_pipes(selector, listeners, stdin_fd, TAP_DRAIN_SECONDS)
+            if errors:
+                for message in errors:
+                    print_error(message)
+                print_error("rule for '" + group.name + "' not saved")
+                continue
+            assigned[group_identity(group)] = output.name
+            assignments.append((group, output.name))
+            print("detected '" + group.name + "'; mapped to " + output.name)
+    except KeyboardInterrupt:
+        print()  # move past the echoed ^C
+        print_error("interrupted; no rules saved")
+        return EXIT_RUNTIME_FAILURE
+    finally:
+        selector.close()
+        terminate_listeners(listeners)
+
+    if not assignments:
+        print("nothing assigned; config unchanged")
+        return EXIT_OK
+
+    parser, _ = load_rules()
+    for group, output_name in assignments:
+        store_rule(parser, group.vendor_product, group.name, output_name)
+    save_rules(parser)
+    print()
+    print("Saved to " + CONFIG_PATH + ":")
+    for line in format_assign_summary(assignments):
+        print(line)
+    return EXIT_OK
+
+
 def build_arg_parser():
     parser = argparse.ArgumentParser(
         prog="touchmap",
@@ -442,6 +719,9 @@ def build_arg_parser():
     map_parser.add_argument("device", help="device name, vendor:product, or unique name substring")
     map_parser.add_argument("output", help="xrandr output name (e.g. HDMI-1)")
     map_parser.set_defaults(func=cmd_map)
+
+    assign_parser = subparsers.add_parser("assign", help="interactively assign touchscreens: tap each monitor when prompted")
+    assign_parser.set_defaults(func=cmd_assign)
 
     return parser
 

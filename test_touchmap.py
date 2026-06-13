@@ -222,5 +222,79 @@ class TestSectionNameRoundTrip(unittest.TestCase):
         self.assertIsNone(touchmap.split_section_name("27C0:0858 Uppercase Identity"))
 
 
+class TestAssignableOutputs(unittest.TestCase):
+
+    def test_inactive_output_excluded(self):
+        outputs = touchmap.parse_connected_outputs(XRANDR_OUTPUT)
+        names = [o.name for o in touchmap.assignable_outputs(outputs)]
+        self.assertEqual(names, ["eDP-1", "HDMI-1"])  # DP-2 is connected but inactive
+
+
+class TestUnassignedTouchGroups(unittest.TestCase):
+
+    def setUp(self):
+        kernel = touchmap.parse_kernel_device_blocks(PROC_INPUT_DEVICES)
+        pointers = touchmap.parse_xinput_slave_pointers(XINPUT_LIST_OUTPUT)
+        self.groups = touchmap.group_physical_devices(kernel, pointers)
+        self.gtch_identity = ("2a94:a84a", "GTCH7503:00 2A94:A84A")
+        self.wingcool_identity = ("27c0:0858", "WingCoolTouch WingCoolTouch")
+
+    def test_initially_all_touch_groups_unassigned(self):
+        names = sorted(g.name for g in touchmap.unassigned_touch_groups(self.groups, {}))
+        self.assertEqual(names, ["GTCH7503:00 2A94:A84A", "WingCoolTouch WingCoolTouch"])
+
+    def test_assigned_group_excluded(self):
+        remaining = touchmap.unassigned_touch_groups(self.groups, {self.gtch_identity: "eDP-1"})
+        self.assertEqual([g.name for g in remaining], ["WingCoolTouch WingCoolTouch"])
+
+    def test_empty_when_all_assigned(self):
+        assigned = {self.gtch_identity: "eDP-1", self.wingcool_identity: "HDMI-1"}
+        self.assertEqual(touchmap.unassigned_touch_groups(self.groups, assigned), [])
+
+
+class TestFormatAssignPrompt(unittest.TestCase):
+
+    def setUp(self):
+        outputs = touchmap.parse_connected_outputs(XRANDR_OUTPUT)
+        self.by_name = {o.name: o for o in outputs}
+
+    def test_primary_output_prompt(self):
+        prompt = touchmap.format_assign_prompt(self.by_name["eDP-1"])
+        self.assertIn("eDP-1", prompt)
+        self.assertIn("1536x864+0+0", prompt)
+        self.assertIn("primary", prompt)
+        self.assertIn("Enter", prompt)
+
+    def test_non_primary_output_prompt(self):
+        prompt = touchmap.format_assign_prompt(self.by_name["HDMI-1"])
+        self.assertIn("HDMI-1", prompt)
+        self.assertIn("1536x864+1536+0", prompt)
+        self.assertNotIn("primary", prompt)
+
+    def test_prompt_is_plain_ascii(self):
+        # Runtime strings must survive any console encoding.
+        for name in ("eDP-1", "HDMI-1"):
+            prompt = touchmap.format_assign_prompt(self.by_name[name])
+            self.assertEqual(prompt, prompt.encode("ascii", "ignore").decode())
+
+
+class TestFormatAssignSummary(unittest.TestCase):
+
+    def test_lines_carry_identity_and_output_in_order(self):
+        kernel = touchmap.parse_kernel_device_blocks(PROC_INPUT_DEVICES)
+        pointers = touchmap.parse_xinput_slave_pointers(XINPUT_LIST_OUTPUT)
+        groups = {g.name: g for g in touchmap.group_physical_devices(kernel, pointers)}
+        assignments = [(groups["WingCoolTouch WingCoolTouch"], "HDMI-1"),
+                       (groups["GTCH7503:00 2A94:A84A"], "eDP-1")]
+        lines = touchmap.format_assign_summary(assignments)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("WingCoolTouch WingCoolTouch", lines[0])
+        self.assertIn("[27c0:0858]", lines[0])
+        self.assertIn("HDMI-1", lines[0])
+        self.assertIn("GTCH7503:00 2A94:A84A", lines[1])
+        self.assertIn("[2a94:a84a]", lines[1])
+        self.assertIn("eDP-1", lines[1])
+
+
 if __name__ == "__main__":
     unittest.main()
