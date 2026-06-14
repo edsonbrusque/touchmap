@@ -8,6 +8,7 @@ built-in GTCH7503 touchscreen + external WingCool USB touch monitor).
 import importlib.machinery
 import importlib.util
 import os
+import tempfile
 import unittest
 
 _loader = importlib.machinery.SourceFileLoader(
@@ -294,6 +295,137 @@ class TestFormatAssignSummary(unittest.TestCase):
         self.assertIn("GTCH7503:00 2A94:A84A", lines[1])
         self.assertIn("[2a94:a84a]", lines[1])
         self.assertIn("eDP-1", lines[1])
+
+
+class TestXdgPaths(unittest.TestCase):
+
+    def test_honors_xdg_env_vars(self):
+        env = {"HOME": "/home/u", "XDG_CONFIG_HOME": "/cfg", "XDG_STATE_HOME": "/state"}
+        self.assertEqual(touchmap.xdg_config_home(env), "/cfg")
+        self.assertEqual(touchmap.xdg_state_dir(env), "/state/touchmap")
+        self.assertEqual(touchmap.log_file_path(env), "/state/touchmap/touchmap.log")
+        self.assertEqual(touchmap.autostart_desktop_path(env), "/cfg/autostart/touchmap.desktop")
+
+    def test_falls_back_to_home(self):
+        env = {"HOME": "/home/u"}
+        self.assertEqual(touchmap.xdg_config_home(env), "/home/u/.config")
+        self.assertEqual(touchmap.xdg_state_dir(env), "/home/u/.local/state/touchmap")
+        self.assertEqual(touchmap.xdg_bin_dir(env), "/home/u/.local/bin")
+        self.assertEqual(touchmap.installed_script_path(env), "/home/u/.local/bin/touchmap")
+        self.assertEqual(touchmap.autostart_desktop_path(env), "/home/u/.config/autostart/touchmap.desktop")
+
+
+class TestDesktopEntryText(unittest.TestCase):
+
+    def setUp(self):
+        self.text = touchmap.desktop_entry_text("/home/u/.local/bin/touchmap")
+
+    def test_required_fields_present(self):
+        self.assertIn("Type=Application", self.text)
+        self.assertIn("Exec=\"/home/u/.local/bin/touchmap\" autostart", self.text)
+        self.assertIn("Terminal=false", self.text)
+        self.assertIn("X-GNOME-Autostart-enabled=true", self.text)
+
+    def test_omits_restrictive_fields(self):
+        self.assertNotIn("OnlyShowIn", self.text)
+        self.assertNotIn("NoDisplay", self.text)
+        self.assertNotIn("X-GNOME-Autostart-Delay", self.text)
+
+    def test_is_plain_ascii(self):
+        self.assertEqual(self.text, self.text.encode("ascii", "ignore").decode())
+
+
+class TestIsInputplugInvocation(unittest.TestCase):
+
+    def test_true_for_xinput_events(self):
+        for event in ("XISlaveAdded", "XISlaveRemoved", "XIDeviceEnabled", "XIMasterAdded"):
+            self.assertTrue(touchmap.is_inputplug_invocation([event, "8", "XISlavePointer", "Name"]))
+
+    def test_false_for_subcommands_and_empty(self):
+        for command in ("list", "apply", "map", "assign", "install", "uninstall", "autostart"):
+            self.assertFalse(touchmap.is_inputplug_invocation([command]))
+        self.assertFalse(touchmap.is_inputplug_invocation([]))
+
+
+class TestParseInputplugEvent(unittest.TestCase):
+
+    def test_parses_four_args(self):
+        event = touchmap.parse_inputplug_event(
+            ["XISlaveAdded", "8", "XISlavePointer", "WingCoolTouch WingCoolTouch"])
+        self.assertEqual(event.event_type, "XISlaveAdded")
+        self.assertEqual(event.device_id, "8")
+        self.assertEqual(event.device_type, "XISlavePointer")
+        self.assertEqual(event.device_name, "WingCoolTouch WingCoolTouch")
+
+    def test_tolerates_short_argv(self):
+        event = touchmap.parse_inputplug_event(["XISlaveRemoved", "8"])
+        self.assertEqual(event.event_type, "XISlaveRemoved")
+        self.assertEqual(event.device_id, "8")
+        self.assertEqual(event.device_type, "")
+        self.assertEqual(event.device_name, "")
+
+
+class TestFormatEventLogLine(unittest.TestCase):
+
+    def test_carries_event_details(self):
+        event = touchmap.parse_inputplug_event(
+            ["XISlaveAdded", "8", "XISlavePointer", "WingCoolTouch WingCoolTouch"])
+        line = touchmap.format_event_log_line(event)
+        self.assertIn("XISlaveAdded", line)
+        self.assertIn("id=8", line)
+        self.assertIn("WingCoolTouch WingCoolTouch", line)
+
+    def test_is_plain_ascii_even_with_unicode_name(self):
+        event = touchmap.parse_inputplug_event(["XISlaveAdded", "8", "XISlavePointer", "Télé Touch"])
+        line = touchmap.format_event_log_line(event)
+        self.assertEqual(line, line.encode("ascii", "ignore").decode())
+
+
+class TestFormatOutputsSnapshot(unittest.TestCase):
+
+    def test_carries_geometry_and_primary_marker(self):
+        outputs = touchmap.parse_connected_outputs(XRANDR_OUTPUT)
+        snapshot = touchmap.format_outputs_snapshot(outputs)
+        self.assertIn("eDP-1*=1536x864+0+0", snapshot)   # primary marked with *
+        self.assertIn("HDMI-1=1536x864+1536+0", snapshot)
+        self.assertIn("DP-2=(inactive)", snapshot)        # connected but no geometry
+
+    def test_empty(self):
+        self.assertEqual(touchmap.format_outputs_snapshot([]), "(none)")
+
+
+class TestEnvironmentProblem(unittest.TestCase):
+
+    def test_wayland_rejected(self):
+        problem = touchmap.environment_problem({"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0"})
+        self.assertIsNotNone(problem)
+        self.assertIn("Wayland", problem)
+
+    def test_missing_display_rejected(self):
+        problem = touchmap.environment_problem({"XDG_SESSION_TYPE": "x11"})
+        self.assertIsNotNone(problem)
+        self.assertIn("DISPLAY", problem)
+
+
+class TestLooksLikeTouchmap(unittest.TestCase):
+
+    def test_real_script_recognized(self):
+        script = os.path.join(os.path.dirname(__file__), "touchmap")
+        self.assertTrue(touchmap.looks_like_touchmap(script))
+
+    def test_unrelated_file_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            other = os.path.join(tmp, "touchmap")
+            with open(other, "w") as f:
+                f.write("#!/bin/sh\necho not us\n")
+            self.assertFalse(touchmap.looks_like_touchmap(other))
+        self.assertFalse(touchmap.looks_like_touchmap("/nonexistent/path/xyz"))
+
+    def test_symlink_recognized(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            link = os.path.join(tmp, "touchmap")
+            os.symlink("/anything/at/all", link)
+            self.assertTrue(touchmap.looks_like_touchmap(link))
 
 
 if __name__ == "__main__":

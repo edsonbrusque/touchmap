@@ -8,6 +8,8 @@ config file of persistent rules. See README.md for usage.
 import argparse
 import collections
 import configparser
+import logging
+import logging.handlers
 import os
 import re
 import selectors
@@ -39,6 +41,9 @@ FLASH_SECONDS = 0.4
 PIPE_READ_BYTES = 4096
 # Grace period for `xinput test` children to exit on SIGTERM before SIGKILL.
 LISTENER_SHUTDOWN_SECONDS = 2.0
+# Rotating diagnostic log: ~1 MiB total across the active file + 3 backups.
+LOG_MAX_BYTES = 256 * 1024
+LOG_BACKUP_COUNT = 3
 
 EXIT_OK = 0
 EXIT_RUNTIME_FAILURE = 1
@@ -52,6 +57,12 @@ XinputPointer = collections.namedtuple("XinputPointer", ["name", "xinput_id"])
 Output = collections.namedtuple("Output", ["name", "is_primary", "geometry"])
 DeviceGroup = collections.namedtuple("DeviceGroup", ["name", "vendor_product", "xinput_ids", "is_touch"])
 Listener = collections.namedtuple("Listener", ["group", "xinput_id", "process"])
+InputplugEvent = collections.namedtuple("InputplugEvent", ["event_type", "device_id", "device_type", "device_name"])
+
+# Module logger; a file handler is attached lazily by setup_logging() on the
+# paths that should be recorded (apply, autostart, hotplug). Interactive
+# commands never call setup_logging(), so they stay silent in the log.
+log = logging.getLogger("touchmap")
 
 
 def print_error(message):
@@ -71,16 +82,28 @@ def run_command(argv):
     return subprocess.run(argv, capture_output=True, text=True)
 
 
-def check_environment():
-    session_type = os.environ.get("XDG_SESSION_TYPE", "")
-    if session_type == "wayland":
-        die("requires X11; this is a Wayland session (the compositor owns touchscreen mapping)", EXIT_BAD_ENVIRONMENT)
-    if not os.environ.get("DISPLAY"):
-        die("no X display (DISPLAY is not set)", EXIT_BAD_ENVIRONMENT)
+def environment_problem(environ=None):
+    """Return a message explaining why touchmap cannot run here, or None if the
+    environment is usable. The session checks are pure over `environ` (and so
+    unit-tested); the tool-presence checks consult PATH via shutil.which."""
+    if environ is None:
+        environ = os.environ
+    if environ.get("XDG_SESSION_TYPE", "") == "wayland":
+        return "requires X11; this is a Wayland session (the compositor owns touchscreen mapping)"
+    if not environ.get("DISPLAY"):
+        return "no X display (DISPLAY is not set)"
     if shutil.which("xinput") is None:
-        die("'xinput' not found; install the xinput package", EXIT_BAD_ENVIRONMENT)
+        return "'xinput' not found; install the xinput package"
     if shutil.which("xrandr") is None:
-        die("'xrandr' not found; install the x11-xserver-utils package", EXIT_BAD_ENVIRONMENT)
+        return "'xrandr' not found; install the x11-xserver-utils package"
+    return None
+
+
+def check_environment():
+    """Hard environment gate for interactive commands: die with a clear message."""
+    problem = environment_problem()
+    if problem:
+        die(problem, EXIT_BAD_ENVIRONMENT)
 
 
 # --- parsers (pure functions over command output / proc text) ---------------
@@ -287,6 +310,146 @@ def format_rule_line(name, vendor_product, output_name):
     """One indented display line for a saved rule, shared by the `list` and
     `assign` summaries so their formatting cannot drift apart."""
     return "  " + name + "  [" + vendor_product + "]  -> " + output_name
+
+
+def output_geometry_string(output):
+    """Geometry for display/logging; a connected-but-inactive output (no CRTC,
+    geometry None) reads '(inactive)'. Shared by `list`, `apply`, and the log
+    snapshot so the rendering cannot drift apart."""
+    return output.geometry if output.geometry else "(inactive)"
+
+
+# --- XDG paths, logging, install artifacts -----------------------------------
+#
+# The path resolvers take an injectable `environ` (default os.environ) so they
+# are pure and unit-testable. There is no XDG variable for the user binary dir;
+# ~/.local/bin is the freedesktop convention.
+
+
+def _resolve_environ(environ):
+    return os.environ if environ is None else environ
+
+
+def _home(environ):
+    return environ.get("HOME") or os.path.expanduser("~")
+
+
+def xdg_config_home(environ=None):
+    environ = _resolve_environ(environ)
+    return environ.get("XDG_CONFIG_HOME") or os.path.join(_home(environ), ".config")
+
+
+def xdg_state_dir(environ=None):
+    environ = _resolve_environ(environ)
+    base = environ.get("XDG_STATE_HOME") or os.path.join(_home(environ), ".local", "state")
+    return os.path.join(base, "touchmap")
+
+
+def xdg_bin_dir(environ=None):
+    environ = _resolve_environ(environ)
+    return os.path.join(_home(environ), ".local", "bin")
+
+
+def log_file_path(environ=None):
+    return os.path.join(xdg_state_dir(environ), "touchmap.log")
+
+
+def installed_script_path(environ=None):
+    return os.path.join(xdg_bin_dir(environ), "touchmap")
+
+
+def autostart_desktop_path(environ=None):
+    return os.path.join(xdg_config_home(environ), "autostart", "touchmap.desktop")
+
+
+def desktop_entry_text(exec_path):
+    """XDG autostart .desktop content. The launcher word-splits Exec (unlike
+    inputplug's -c token), so the `autostart` argument can follow the path; the
+    path is double-quoted per the Desktop Entry spec so a HOME with spaces does
+    not truncate it."""
+    return (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=touchmap\n"
+        "Comment=Map touchscreens to the correct monitor on X11\n"
+        "Exec=\"" + exec_path + "\" autostart\n"
+        "Terminal=false\n"
+        "X-GNOME-Autostart-enabled=true\n"
+    )
+
+
+def is_inputplug_invocation(argv):
+    """True when touchmap was launched as inputplug's callback. inputplug passes
+    the XInput event type (e.g. 'XISlaveAdded') as the first argument; none of
+    touchmap's subcommands start with 'XI', so this sentinel is unambiguous."""
+    return bool(argv) and argv[0].startswith("XI")
+
+
+def parse_inputplug_event(argv):
+    """Parse inputplug's appended args (event-type device-id device-type
+    device-name). Tolerant of a short argv: missing fields become empty."""
+    fields = (list(argv) + [""] * 4)[:4]
+    return InputplugEvent(event_type=fields[0], device_id=fields[1],
+                          device_type=fields[2], device_name=fields[3])
+
+
+def format_event_log_line(event):
+    """One ASCII log line describing an inputplug hierarchy event. The device
+    name is stripped to ASCII so the line is safe on any console/log encoding."""
+    return ("inputplug event " + event.event_type + " id=" + event.device_id
+            + " type=" + event.device_type
+            + " name='" + strip_non_ascii(event.device_name) + "'")
+
+
+def format_outputs_snapshot(outputs):
+    """Compact one-line summary of connected outputs and their geometry, logged
+    at each working apply. A mapping done against a transient/wrong layout (e.g.
+    mid monitor power-cycle, before the desktop settles) is then visible after
+    the fact instead of being indistinguishable from a correct one."""
+    if not outputs:
+        return "(none)"
+    parts = []
+    for output in outputs:
+        primary = "*" if output.is_primary else ""
+        parts.append(output.name + primary + "=" + output_geometry_string(output))
+    return " ".join(parts)
+
+
+def setup_logging(environ=None):
+    """Attach a rotating file handler to the module logger. Idempotent, and
+    never fatal: if the state dir is unwritable, carry on without a log rather
+    than break apply/autostart. delay=True means no file is created until the
+    first INFO-or-higher record, so a quiet no-op leaves nothing behind."""
+    if log.handlers:
+        return
+    path = log_file_path(environ)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT,
+            encoding="utf-8", delay=True)
+    except OSError:
+        return
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s [%(process)d] %(levelname)s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S"))
+    log.addHandler(handler)
+    log.setLevel(logging.DEBUG)
+    log.propagate = False
+
+
+def looks_like_touchmap(path):
+    """True if `path` is a touchmap install we may overwrite/remove without
+    --force: a symlink in our managed location, or a copy of this script."""
+    if os.path.islink(path):
+        return True
+    try:
+        with open(path) as f:
+            head = f.read(256)
+    except OSError:
+        return False
+    return head.startswith("#!") and "touchmap" in head
 
 
 # --- argument resolution ------------------------------------------------------
@@ -556,7 +719,7 @@ def cmd_list(args):
     if outputs:
         name_width = max(len(o.name) for o in outputs)
         for output in outputs:
-            geometry = output.geometry if output.geometry else "(inactive)"
+            geometry = output_geometry_string(output)
             primary = "  (primary)" if output.is_primary else ""
             print("  {0:<{nw}}  {1}{2}".format(output.name, geometry, primary, nw=name_width))
     else:
@@ -564,21 +727,25 @@ def cmd_list(args):
     return EXIT_OK
 
 
-def cmd_apply(args):
+def cmd_apply(args=None):
     _, rules = load_rules()
     if not rules:
         return EXIT_OK
 
     # apply runs on every hotplug event; when none of the configured devices
     # are attached (checked against the free /proc read), return before
-    # spawning xinput/xrandr at all.
+    # spawning xinput/xrandr at all. Logging is set up only past this guard, so
+    # a no-op apply on the hot path leaves no log file or state dir behind.
     kernel_devices = read_kernel_devices()
     present_identities = {(d.vendor + ":" + d.product, d.name) for d in kernel_devices}
     if not any(identity in present_identities for identity in rules):
         return EXIT_OK
 
+    setup_logging()
     groups = group_physical_devices(kernel_devices, read_xinput_pointers())
-    connected = {o.name for o in read_connected_outputs()}
+    outputs = read_connected_outputs()
+    outputs_by_name = {o.name: o for o in outputs}
+    log.info("apply: outputs " + format_outputs_snapshot(outputs))
     groups_by_identity = {group_identity(g): g for g in groups}
 
     failed = False
@@ -586,12 +753,66 @@ def cmd_apply(args):
         group = groups_by_identity.get(identity)
         if group is None:
             continue  # device not present; it may be plugged in later
-        if output_name not in connected:
-            continue  # output not connected; the same panel may return later
-        for message in map_group_to_output(group, output_name):
-            warn(message)
+        target = outputs_by_name.get(output_name)
+        if target is None:
+            # device is here but its monitor is not; worth recording.
+            log.info("'" + strip_non_ascii(identity[1]) + "' present but output " + output_name + " not connected; skipped")
+            continue
+        geometry = output_geometry_string(target)
+        errors = map_group_to_output(group, output_name)
+        if errors:
+            for message in errors:
+                warn(message)
+                log.warning(strip_non_ascii(message))
             failed = True
+        else:
+            log.info("mapped '" + strip_non_ascii(group.name) + "' to " + output_name + " " + geometry)
     return EXIT_RUNTIME_FAILURE if failed else EXIT_OK
+
+
+def handle_inputplug_event(argv):
+    """Entry point when launched as inputplug's callback (see main). Logs the
+    OS-provided event - the record the user wants - then re-applies rules."""
+    setup_logging()
+    log.info(format_event_log_line(parse_inputplug_event(argv)))
+    # inputplug only runs under X, but stay defensive: never die on this path.
+    if environment_problem():
+        return EXIT_OK
+    return cmd_apply()
+
+
+def cmd_autostart(args):
+    """Login entry point run by the autostart .desktop: apply saved rules, then
+    hand off to inputplug for hotplug re-mapping if it is installed. On a
+    non-usable session it logs and exits 0 - it must never crash at login with
+    no terminal to see the message."""
+    setup_logging()
+    log.info("autostart: DISPLAY=" + os.environ.get("DISPLAY", "")
+             + " session=" + os.environ.get("XDG_SESSION_TYPE", ""))
+
+    problem = environment_problem()
+    if problem:
+        log.info("autostart: not usable: " + problem + "; nothing to do")
+        return EXIT_OK
+
+    cmd_apply()
+
+    inputplug = shutil.which("inputplug")
+    if inputplug is None:
+        log.info("autostart: inputplug not found; login mapping done, no hotplug watcher")
+        return EXIT_OK
+
+    # inputplug execvp's its -c token verbatim (no shell splitting), so it must
+    # be the bare script path; inputplug appends the event args, which main()
+    # detects and routes to apply.
+    self_path = os.path.realpath(sys.argv[0])
+    argv = [inputplug, "-d", "-c", self_path]
+    log.info("autostart: exec " + " ".join(argv))
+    try:
+        os.execvp(inputplug, argv)  # replaces this process; nothing runs after
+    except OSError as error:
+        log.warning("autostart: exec inputplug failed: " + str(error))
+        return EXIT_OK
 
 
 def cmd_map(args):
@@ -702,6 +923,79 @@ def cmd_assign(args):
     return EXIT_OK
 
 
+def cmd_install(args):
+    source = os.path.realpath(sys.argv[0])
+    dest = installed_script_path()
+    desktop = autostart_desktop_path()
+
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    os.makedirs(os.path.dirname(desktop), exist_ok=True)
+
+    if os.path.lexists(dest) and not looks_like_touchmap(dest) and not args.force:
+        die("'" + dest + "' exists and is not a touchmap install; use --force to overwrite", EXIT_RUNTIME_FAILURE)
+
+    if args.copy:
+        # Write beside dest then atomically rename in: source is fully read
+        # before dest is overwritten (so re-installing the running copy onto
+        # itself is safe), and an interrupted copy never leaves a truncated
+        # binary on PATH.
+        tmp = dest + ".tmp"
+        shutil.copy2(source, tmp)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, dest)
+    else:
+        if os.path.lexists(dest):
+            os.remove(dest)
+        os.symlink(source, dest)
+
+    with open(desktop, "w") as f:
+        f.write(desktop_entry_text(dest))
+
+    print(("copied " if args.copy else "symlinked ") + source + " -> " + dest)
+    print("autostart entry: " + desktop)
+    if shutil.which("inputplug") is None:
+        print("note: 'inputplug' not found; hotplug re-mapping is disabled (login mapping still works).")
+        print("      install it (e.g. 'sudo apt install inputplug') to re-map on replug.")
+    bin_dir = os.path.dirname(dest)
+    if bin_dir not in os.environ.get("PATH", "").split(os.pathsep):
+        print("note: " + bin_dir + " is not on your PATH; add it to run 'touchmap' without a full path.")
+    return EXIT_OK
+
+
+def cmd_uninstall(args):
+    dest = installed_script_path()
+    desktop = autostart_desktop_path()
+    removed = []
+
+    if os.path.lexists(desktop):
+        os.remove(desktop)
+        removed.append(desktop)
+    if os.path.lexists(dest):
+        if looks_like_touchmap(dest):
+            os.remove(dest)
+            removed.append(dest)
+        else:
+            warn("'" + dest + "' is not a touchmap install; left in place")
+
+    if args.purge:
+        if os.path.exists(CONFIG_PATH):
+            os.remove(CONFIG_PATH)
+            removed.append(CONFIG_PATH)
+        state = xdg_state_dir()
+        if os.path.isdir(state):
+            shutil.rmtree(state)
+            removed.append(state)
+
+    if removed:
+        for path in removed:
+            print("removed " + path)
+    else:
+        print("nothing to remove; touchmap is not installed")
+    if not args.purge:
+        print("kept saved rules and log; use --purge to remove them too")
+    return EXIT_OK
+
+
 def build_arg_parser():
     parser = argparse.ArgumentParser(
         prog="touchmap",
@@ -723,12 +1017,37 @@ def build_arg_parser():
     assign_parser = subparsers.add_parser("assign", help="interactively assign touchscreens: tap each monitor when prompted")
     assign_parser.set_defaults(func=cmd_assign)
 
+    # needs_env=False: these touch only files (install/uninstall) or do their
+    # own soft environment handling (autostart), so main() skips the hard X
+    # gate for them. Commands default to needs_env=True (set below).
+    install_parser = subparsers.add_parser("install", help="install to ~/.local/bin and add a login + hotplug autostart entry")
+    install_parser.add_argument("--copy", action="store_true", help="copy the script instead of symlinking it (for clean machines)")
+    install_parser.add_argument("--force", action="store_true", help="overwrite an existing non-touchmap file at the install path")
+    install_parser.set_defaults(func=cmd_install, needs_env=False)
+
+    uninstall_parser = subparsers.add_parser("uninstall", help="remove the installed script and autostart entry")
+    uninstall_parser.add_argument("--purge", action="store_true", help="also delete saved rules and the log")
+    uninstall_parser.set_defaults(func=cmd_uninstall, needs_env=False)
+
+    autostart_parser = subparsers.add_parser("autostart", help="login entry point: apply rules, then watch for hotplug via inputplug")
+    autostart_parser.set_defaults(func=cmd_autostart, needs_env=False)
+
     return parser
 
 
 def main():
+    argv = sys.argv[1:]
+    # inputplug launches us as its callback with the XInput event type as the
+    # first arg; intercept before argparse, which would reject it as an unknown
+    # subcommand and exit 2 (fatal noise at autostart with no terminal).
+    if is_inputplug_invocation(argv):
+        return handle_inputplug_event(argv)
+
     args = build_arg_parser().parse_args()
-    check_environment()
+    # Commands declare whether they need a working X session via needs_env on
+    # their subparser (default True); only those pay the hard environment gate.
+    if getattr(args, "needs_env", True):
+        check_environment()
     return args.func(args)
 
 

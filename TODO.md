@@ -1,51 +1,34 @@
 # TODO
 
-## Plan: persistence & hotplug integration (Phase 2)
+## Future work
 
-### Goal
+### Display-only / RANDR hotplug (srandrd companion)
 
-Make saved rules survive login and USB/monitor hotplug without anyone running `touchmap apply` by hand, and retire the hand-written predecessor on the dev machine.
+`inputplug` only fires on XInput hierarchy events (device add/remove/enable/disable). A monitor power-cycle that reconfigures the display *without* re-enumerating the input device fires no XInput event, so the mapping is not re-applied until the next input event or a manual `touchmap apply`. And even when inputplug does fire, it can run mid-reconfiguration and map against a transient geometry, with nothing re-triggering once the desktop settles. (Both observed live on 2026-06-13.)
 
-### Approach
+Plan: have `autostart` also launch [`srandrd`](https://github.com/jceb/srandrd) → `touchmap apply` on xrandr output-change events, mirroring the inputplug delegation. Caveat: srandrd can only re-*trigger* apply; it cannot fix a display that settles in a broken state (see below). A short settle-delay or a retry before the final apply may help the transient-geometry case.
 
-Ship an autostart `.desktop` entry that runs `inputplug -c 'touchmap apply'` when `inputplug` is installed, falling back to a plain `touchmap apply` at login when it is not. No daemon of our own — `apply` is already the cheap, idempotent hot path that no-ops before spawning anything when no configured device is attached, so running it on every hierarchy event is fine. Add install/uninstall instructions, including removing the predecessor `~/.local/bin/map-touchscreens.sh` and its autostart entry.
+### Investigate: a monitor power-cycle can corrupt the display state
 
-### Out of scope
+On the dev machine, powering the external monitor off/on sometimes brings the desktop back in a corrupt RANDR state: a stray `Transform: 0.8` on the outputs and a collapsed framebuffer (`Screen 0: current 1280x720` while the outputs still claim ~3072 wide). In that state `xinput map-to-output` computes garbage matrices regardless of input, so touch is wrong even after a correct `apply`. Reconnecting the HDMI cable recovered the display, after which `apply` was correct. This is a Cinnamon / monitor / EDID power-on issue a layer below touchmap — touchmap cannot fix a display that settles wrong. Investigate reproducibility, whether it is monitor-specific, and whether a fixed display profile or a `--transform none` reset avoids it.
 
-- Wayland (compositors own the mapping; detect and exit with a clear message).
+### Smaller items
+
+- systemd `--user` unit with `Restart=on-failure` as an alternative to the autostart `.desktop`, to re-supervise `inputplug` if X restarts mid-session without a re-login.
+- Optional event-type filtering to reduce hotplug log volume (`inputplug` fires for all input devices, keyboards and mice included).
+
+## Non-goals
+
+- Wayland (compositors own the mapping; touchmap detects it and exits with a clear message).
 - Touch *calibration* (corner accuracy) — that's xinput_calibrator's job.
 - GUI of any kind.
-- Rotation/transformation matrices beyond what `map-to-output` already handles.
+- Rotation / transformation matrices beyond what `map-to-output` already handles.
 
----
-
-## Reference — findings from the 2026-06-12 session
-
-### Prior-art research (why this tool should exist)
-
-- No existing open-source tool covers interactive assignment + persistence + hotplug. People hand-write the same script (gists, blog posts).
-- `xinput map-to-output <id> <output>` is the underlying primitive; X11 only.
-- [xinput_calibrator](https://github.com/tias/xinput_calibrator) / [xlibinput_calibrator](https://github.com/kreijack/xlibinput_calibrator): calibration accuracy only, adjacent problem, not mapping.
-- [inputplug](https://github.com/andrewshadura/inputplug): daemon that runs a command on XInput hierarchy events (device added/removed). Packaged in Debian/Ubuntu. Solves the replug problem; use it instead of writing our own watcher.
-- Cinnamon (6.6.7) has **no GUI** for touchscreen mapping — confirmed by enumerating `/usr/share/cinnamon/cinnamon-settings/modules/` (only `cs_mouse`, `cs_display`, no touchscreen module). KDE Plasma (Wayland) and GNOME (Wayland) handle this; X11 desktops don't.
-- ArchWiki Touchscreen page confirms script + udev/autostart is the state of the art.
-
-### xinput behaviour learned the hard way
-
-- `xinput list --id-only '<name>'` **fails outright** when two devices share a name, even with the `pointer:` prefix the error message suggests. Must parse `xinput list` output to get IDs.
-- One physical USB touchscreen can register as **two identical slave pointers** (separate USB interfaces) — both must be mapped.
-- Mappings are lost on reboot **and** on USB replug of the touch device.
-
-### Reference hardware (dev machine, Acer notebook + external touch monitor)
+## Reference hardware (dev machine, Acer notebook + external touch monitor)
 
 | Device | Identity | Connection | Maps to |
 |---|---|---|---|
 | Built-in touchscreen | `GTCH7503:00 2A94:A84A` | I2C HID | `eDP-1` (1920x1080) |
 | External touch monitor | `WingCoolTouch WingCoolTouch`, USB `27c0:0858` (two slave pointers) | USB | `HDMI-1` (1920x1080) |
 
-Useful inspection commands: `xinput list`, `xrandr --query | grep -w connected`, `grep -B5 -A5 -i touch /proc/bus/input/devices`, `echo $XDG_SESSION_TYPE`.
-
-### Current workaround to be replaced
-
-- `~/.local/bin/map-touchscreens.sh` — hardcoded name-to-output mapping, parses `xinput list` for IDs.
-- `~/.config/autostart/map-touchscreens.desktop` — runs it at login (3 s delay). No hotplug handling.
+Useful inspection: `xinput list`, `xrandr --query | grep -w connected`, `grep -B5 -A5 -i touch /proc/bus/input/devices`, `xinput list-props <id> | grep -i "Coordinate Transformation Matrix"`.
